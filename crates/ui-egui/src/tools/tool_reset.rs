@@ -90,7 +90,16 @@ fn reset_tool(app: &mut PhotocraftApp, tool: Tool) {
         // The session brush is the options bar's tool's: make sure it is `tool`'s before resetting.
         crate::paint_mouse::sync_tool_brush(app);
         app.ui.tool_brushes.retain(|(t, _)| *t != tool);
+        // The Eraser's Reset Tool resets the tip but keeps Pressure for Size and Pressure for
+        // Opacity as they were (#17700).
+        let brush = &app.session.tools.brush;
+        let pressure = (tool == Tool::Eraser).then_some((brush.pressure_size, brush.pressure_opacity));
         reset_session_brush(app);
+        if let Some((size, opacity)) = pressure {
+            app.session.tools.brush.pressure_size = size;
+            app.session.tools.brush.pressure_opacity = opacity;
+            app.session.tools.brush_changed();
+        }
     }
 }
 
@@ -229,7 +238,7 @@ pub fn option_keys(tool: Tool) -> &'static [&'static str] {
         Tool::ColorReplacement => reset!(cr_mode, cr_sampling, cr_limits, cr_tolerance, cr_anti_alias),
         Tool::MagicEraser => reset!(tolerance, anti_alias, contiguous, magic_eraser_opacity),
         Tool::Gradient => reset!(gradient_style, gradient_reverse, gradient_dither, gradient_classic, gradient_blend_mode, fill_opacity),
-        Tool::PaintBucket => reset!(bucket_fill_pattern, bucket_blend_mode, bucket_clear, fill_opacity, tolerance, anti_alias, contiguous),
+        Tool::PaintBucket => reset!(bucket_fill_pattern, bucket_blend_mode, bucket_clear, bucket_behind, fill_opacity, tolerance, anti_alias, contiguous),
         Tool::Type | Tool::VerticalType | Tool::HorizontalTypeMask | Tool::VerticalTypeMask => {
             reset!(type_font, type_style, type_size, type_aa, type_align, type_direction, type_style_defaults)
         }
@@ -472,3 +481,7 @@ mod tests {
 #[cfg(test)]
 #[path = "../patch_sample_all_default_tests.rs"]
 mod patch_sample_all_default_tests;
+
+#[cfg(test)]
+#[path = "eraser_reset_keeps_pressure_tests.rs"]
+mod eraser_reset_keeps_pressure_tests;
