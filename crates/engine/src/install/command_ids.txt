@@ -662,6 +662,7 @@ edit.preferences.rawDefaults
 edit.preferences.integrations
 edit.keyboardShortcuts
 edit.menus
+edit.customizeSaveFormats
 edit.toolbar
 edit.fade
 edit.purge.undo
@@ -818,6 +819,7 @@ layer.new.artboardFromLayers
 layer.artboard.set
 view.clearSelectedArtboardGuides
 layer.artboard.addBeside
+view.show.artboardNames
 file.export.artboardsToFiles
 file.export.artboardsToPdf
 filter.liquify
@@ -936,6 +938,7 @@ view.clearSlices
 file.export.saveForWebLegacy
 file.export.exportPreferences
 file.export.quickExport
+file.export.share
 file.generate.imageAssets
 file.automate.contactSheetII
 file.automate.createDroplet
