@@ -388,20 +388,24 @@ fn face_sculpt(s: &mut Session, p: &Value) -> Result<Value> {
             m.insert("contour".into(), serde_json::to_value(pts).map_err(|e| bad(format!("the contour would not serialise: {e}")))?);
         }
     }
+    let layer_field = field.clone();
+    let mask_field = field.clone();
     let r = crate::distort_cmds::run_on_layer(
         s,
         FACE_SCULPT,
         "Face Sculpt",
         &stored,
         false,
-        &|surf, sel, _| {
-            let out = apply_liquify(surf, &field);
-            Ok(match sel {
+        Box::new(move |surf, sel, _, _| {
+            let out = apply_liquify(surf, &layer_field);
+            Ok(Some(match sel {
                 Some(sel) => crate::distort_cmds::mix_by_selection(surf, &out, sel)?,
                 None => out,
-            })
-        },
-        Some(&|mask, _| Ok(apply_liquify(mask, &field))),
+            }))
+        }),
+        Some(Box::new(move |mask, _, _| Ok(apply_liquify(mask, &mask_field)))),
+        None,
+        |v| v,
     )?;
     let mut r = r;
     r["ms"] = json!(t0.ms());

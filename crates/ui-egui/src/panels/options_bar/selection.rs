@@ -1,25 +1,30 @@
-//! The options-bar members of the selection tools: the marquees, the lassos and the Magic Wand.
+//! The options-bar members of the selection tools: the marquees, the lassos, the Magic Wand and the Selection Brush.
 
 use std::ops::RangeInclusive;
 
 use craft::behavior::geometry::{Constraint, SelectionOperation};
 use craft::behavior::quantity::Reader;
-use craft::behavior::{NumberCodec, PixelSize};
+use craft::behavior::{DocKey, IconId, NumberCodec, PixelSize};
 use craft::color_ui::ui::{SampleSize, SampleSizeSelect};
 use craft::imaging::ui::select::{SelectionOpWords, selection_operations};
 use craft::ui::bars::ConstraintFields;
-use craft::ui::buttons::{Button, SplitButton, ToggleButton};
+use craft::ui::buttons::{Button, IconButton, SplitButton, ToggleButton};
 use craft::ui::choice::{Checkbox, Segmented};
 use craft::ui::contract::{Bind, Entry, Props as _, Show as _, ShowContainer as _, SideLabel, Sizing, clicked};
 use craft::ui::display::{Divider, Shade, Text};
 use craft::ui::form::Field;
+use craft::ui::layout_components::Row;
+use craft::ui::pickers::Select;
+use craft::ui::popover::Popover;
+use craft::ui::primitives::ContentPainterCx;
+use craft::ui::runtime::access::PopupKind;
 use craft::ui::runtime::commands::{CommandRef, CommandState};
 use craft::ui::runtime::env::{Env, Label, UnitKind};
 use craft::ui::text::NumberField;
 use photocraft_engine::prefs::Unit;
 
 use crate::PhotocraftApp;
-use crate::state::Tool;
+use crate::state::{SelectionOverlayColor, Tool};
 
 /// The ruler units Fixed Size can show, with the framework's kind of each.
 const FIXED_SIZE_UNITS: [(Unit, UnitKind); 7] = [
@@ -195,8 +200,12 @@ pub(crate) fn source_states(app: &PhotocraftApp, name: &'static str) -> std::syn
 }
 
 /// The Select and Mask… button; its enabled state is [`command_states`]'.
-fn select_and_mask(ui: &mut egui::Ui) {
-    Button::command(SELECT_AND_MASK).show(ui);
+fn select_and_mask(app: &PhotocraftApp, ui: &mut egui::Ui) {
+    if app.session.prefs().workspace.narrow_options_bar() {
+        IconButton::command(IconId::new("layer_mask"), SELECT_AND_MASK).tooltip(label("Select and Mask…")).show(ui);
+    } else {
+        Button::command(SELECT_AND_MASK).show(ui);
+    }
 }
 
 /// The marquee's Style, Width, swap and Height cells over the stored tool options.
@@ -298,9 +307,8 @@ fn marquee(app: &mut PhotocraftApp, ui: &mut egui::Ui, tool: Tool) {
     divider(ui);
     // A single row or column has no style or size: Photoshop greys them.
     constraint_fields(app, ui, sized);
-    smart_selection(app, ui, tool);
     divider(ui);
-    select_and_mask(ui);
+    select_and_mask(app, ui);
 }
 
 /// A faint hint after the members.
@@ -320,8 +328,7 @@ fn lasso(app: &mut PhotocraftApp, ui: &mut egui::Ui, tool: Tool) {
         magnetic_settings(app, ui);
         divider(ui);
     }
-    smart_selection(app, ui, tool);
-    select_and_mask(ui);
+    select_and_mask(app, ui);
     let enter = crate::shortcuts::pretty("Enter");
     // The framework's selection tools own the open outline the hints follow.
     if tool == Tool::MagneticLasso {
@@ -385,16 +392,19 @@ fn magnetic_settings(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
     }
 }
 
-/// The ML selection actions every selection tool's bar shares: Select Subject with its tier
-/// segment, and Select Face. Subject is one action whose tier is a parameter (the Photoshop
-/// Select Subject precedent) — the standard U²-Netᵖ line, or the FeyNoBg hair tier, which is
-/// heavy on purpose (~10s, GB-scale memory, ort builds with the model placed only) and never
-/// the default. Face is the portrait pipeline's entry: the drawn selection — any selection
-/// tool's — scopes the recipe dialog, and its OK builds the layers.
+/// The ML selection actions every selection tool's bar shares: Select Subject, and a popover
+/// with the tier, Select Face and the person regions. Subject is one action whose tier is a
+/// parameter (the Photoshop Select Subject precedent).
+/// Whether Smart selection's extras popover (the tier, Select Face, the person regions) is open.
+#[derive(Clone, Copy, Default)]
+struct SmartExtrasOpen(bool);
+
 pub(crate) fn smart_selection(app: &mut PhotocraftApp, ui: &mut egui::Ui, tool: Tool) {
     divider(ui);
-    let subject = Button::new(label("Select Subject")).show(ui);
-    if clicked(&subject.response) {
+    // The icon form, always: the marquee bar's width budget fits no second text button, and the
+    // other selection bars are no wider. The name stays "Select Subject" for the reader and the
+    // accessibility tree alike.
+    if crate::option_cells::action(ui, label("Select Subject"), IconId::new("object_select"), true, true).clicked() {
         let mode = crate::tool_feedback::click_mode(app, tool, app.ui.selection_mode, ui.ctx().input(|i| i.modifiers));
         let matting = app.ui.tool_options.subject_hair;
         let result = app.run("select.subject", serde_json::json!({ "mode": mode, "matting": matting }));
@@ -407,58 +417,77 @@ pub(crate) fn smart_selection(app: &mut PhotocraftApp, ui: &mut egui::Ui, tool: 
         }
         crate::retouch_ui::report_smart_result(app, result, tl!("No subject found — try Object Selection or the Lasso"));
     }
-    let tiers = [Entry::new(false, label("Standard")), Entry::new(true, label("Hair"))];
-    let picked = Segmented::new(label("Subject tier"), Bind::given(app.ui.tool_options.subject_hair), &tiers).show(ui).value().copied();
-    if let Some(hair) = picked {
-        app.ui.tool_options.subject_hair = hair;
-    }
+    smart_selection_extras(app, ui);
     divider(ui);
-    let face = Button::new(label("Select Face")).show(ui);
-    if clicked(&face.response) {
-        let mut scoped = serde_json::Map::new();
-        if let Some(box_) = app.session.active().and_then(|st| st.doc.selection.as_ref()).map(|m| m.content_bounds()) {
-            scoped.insert("roi".into(), serde_json::json!([box_.x0, box_.y0, box_.width(), box_.height()]));
+}
+
+/// The popover behind Smart selection: the subject's tier segment, Select Face and the person
+/// regions. The bar row fits the two icons alone; the extras are one popover away and keep
+/// their full-width controls there. Subject is one action whose tier is a parameter (the
+/// Photoshop Select Subject precedent) — the standard U²-Netᵖ line, or the FeyNoBg hair tier,
+/// which is heavy on purpose (~10s, GB-scale memory, ort builds with the model placed only)
+/// and never the default. Face is the portrait pipeline's entry: the drawn selection — any
+/// selection tool's — scopes the recipe dialog, and its OK builds the layers.
+fn smart_selection_extras(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
+    Row::new().show(ui, |ui, cx| {
+        let open = &mut cx.memory.shown::<SmartExtrasOpen>(cx.id).0;
+        let button = IconButton::new(IconId::new("settings")).label(label("Smart selection options")).popup(PopupKind::Dialog).expanded(*open).show(ui).response;
+        if clicked(&button) {
+            *open = !*open;
         }
-        if let Err(error) = crate::filter_dialog::open_with_values(app, "portrait.create", scoped) {
-            app.ui.status = error;
-            app.ui.status_error = true;
-        }
-    }
-    // The person regions, the same analysis Smart Portrait builds, as quick selections: the
-    // main part reruns the last-picked region, the arrow lists them all. The first ask pays
-    // the analysis; the pixel cache then serves the rest instantly.
-    let regions: [Entry<&'static str>; 14] = [
-        Entry::new("skin", label("Skin")),
-        Entry::new("face", label("Face")),
-        Entry::new("hair", label("Hair")),
-        Entry::new("eyes", label("Eyes")),
-        Entry::new("eyelids", label("Eyelids")),
-        Entry::new("lips", label("Lips")),
-        Entry::new("cheeks", label("Cheeks")),
-        Entry::new("clothes", label("Clothes")),
-        // The fashion tier's clothing split (schp-atr.onnx) — the keys are the engine's
-        // `select.region` names.
-        Entry::new("upperClothes", label("Upper Clothes")),
-        Entry::new("lowerClothes", label("Lower Clothes")),
-        Entry::new("dress", label("Dress")),
-        Entry::new("shoes", label("Shoes")),
-        Entry::new("bag", label("Bag")),
-        Entry::new("scarf", label("Scarf")),
-    ];
-    let picked = SplitButton::new(label("Select Region"), &regions).arrow_label(label("Person regions")).show(ui);
-    let run_region = |app: &mut PhotocraftApp, region: String| {
-        let mode = crate::tool_feedback::click_mode(app, Tool::MagicWand, app.ui.selection_mode, app.ctx().input(|i| i.modifiers));
-        let result = app.run("select.region", serde_json::json!({ "region": region, "mode": mode }));
-        crate::retouch_ui::report_smart_result(app, result, tl!("No person region found — try Select Subject first"));
-    };
-    if let Some(region) = picked.chosen {
-        app.ui.tool_options.region_pick = region.to_owned();
-        let region = app.ui.tool_options.region_pick.clone();
-        run_region(app, region);
-    } else if clicked(&picked.response) {
-        let region = app.ui.tool_options.region_pick.clone();
-        run_region(app, region);
-    }
+        Popover::new(label("Smart selection options"), Bind::bound(open)).opened_by(&button).show(ui, |ui, _| {
+            let tiers = [Entry::new(false, label("Standard")), Entry::new(true, label("Hair"))];
+            if let Some(hair) = Segmented::new(label("Subject tier"), Bind::given(app.ui.tool_options.subject_hair), &tiers).show(ui).value().copied() {
+                app.ui.tool_options.subject_hair = hair;
+            }
+            let face = Button::new(label("Select Face")).show(ui);
+            if clicked(&face.response) {
+                let mut scoped = serde_json::Map::new();
+                if let Some(box_) = app.session.active().and_then(|st| st.doc.selection.as_ref()).map(|m| m.content_bounds()) {
+                    scoped.insert("roi".into(), serde_json::json!([box_.x0, box_.y0, box_.width(), box_.height()]));
+                }
+                if let Err(error) = crate::filter_dialog::open_with_values(app, "portrait.create", scoped) {
+                    app.ui.status = error;
+                    app.ui.status_error = true;
+                }
+            }
+            // The person regions, the same analysis Smart Portrait builds, as quick selections: the
+            // main part reruns the last-picked region, the arrow lists them all. The first ask pays
+            // the analysis; the pixel cache then serves the rest instantly.
+            let regions: [Entry<&'static str>; 14] = [
+                Entry::new("skin", label("Skin")),
+                Entry::new("face", label("Face")),
+                Entry::new("hair", label("Hair")),
+                Entry::new("eyes", label("Eyes")),
+                Entry::new("eyelids", label("Eyelids")),
+                Entry::new("lips", label("Lips")),
+                Entry::new("cheeks", label("Cheeks")),
+                Entry::new("clothes", label("Clothes")),
+                // The fashion tier's clothing split (schp-atr.onnx) — the keys are the engine's
+                // `select.region` names.
+                Entry::new("upperClothes", label("Upper Clothes")),
+                Entry::new("lowerClothes", label("Lower Clothes")),
+                Entry::new("dress", label("Dress")),
+                Entry::new("shoes", label("Shoes")),
+                Entry::new("bag", label("Bag")),
+                Entry::new("scarf", label("Scarf")),
+            ];
+            let picked = SplitButton::new(label("Select Region"), &regions).arrow_label(label("Person regions")).show(ui);
+            let run_region = |app: &mut PhotocraftApp, region: String| {
+                let mode = crate::tool_feedback::click_mode(app, Tool::MagicWand, app.ui.selection_mode, app.ctx().input(|i| i.modifiers));
+                let result = app.run("select.region", serde_json::json!({ "region": region, "mode": mode }));
+                crate::retouch_ui::report_smart_result(app, result, tl!("No person region found — try Select Subject first"));
+            };
+            if let Some(region) = picked.chosen {
+                app.ui.tool_options.region_pick = region.to_owned();
+                let region = app.ui.tool_options.region_pick.clone();
+                run_region(app, region);
+            } else if clicked(&picked.response) {
+                let region = app.ui.tool_options.region_pick.clone();
+                run_region(app, region);
+            }
+        });
+    });
 }
 
 /// The Magic Wand: operations, Sample Size, Tolerance, Anti-alias, Contiguous, Sample All Layers,
@@ -484,7 +513,81 @@ fn wand(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
         app.ui.tool_options.sample_all.magic_wand = next;
     }
     smart_selection(app, ui, Tool::MagicWand);
-    select_and_mask(ui);
+    divider(ui);
+    select_and_mask(app, ui);
+}
+
+/// Whether the Selection Brush's Overlay Option popup is open, kept by the framework per viewer.
+#[derive(Clone, Copy, Default)]
+struct OverlayOpen(bool);
+
+/// The swatch of an overlay colour, in its dropdown row and on the closed dropdown.
+fn overlay_swatch(color: &SelectionOverlayColor, cx: &ContentPainterCx, rect: egui::Rect) {
+    let [r, g, b] = color.rgb();
+    cx.painter.add(egui::Shape::rect_filled(rect, egui::CornerRadius::same(1), egui::Color32::from_rgb(r, g, b)));
+}
+
+/// The gear at the bar's right end and its Overlay Option popup (#16849): one Color dropdown of the
+/// thirteen tint colours, each named and with its swatch. A pick recolours the tint at once.
+fn selection_brush_overlay(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
+    let colors: Vec<Entry<SelectionOverlayColor>> = SelectionOverlayColor::ALL.iter().map(|c| Entry::new(*c, label(c.name()))).collect();
+    // A copy, written back only on a pick: a borrow of the tracked options every frame moves their revision.
+    let mut picked = app.ui.tool_options.selection_brush_overlay;
+    let current = &mut picked;
+    Row::new().show(ui, |ui, cx| {
+        let open = &mut cx.memory.shown::<OverlayOpen>(cx.id).0;
+        let button = IconButton::new(IconId::new("settings")).label(label("Overlay Option")).popup(PopupKind::Dialog).expanded(*open).show(ui).response;
+        if craft::ui::contract::clicked(&button) {
+            *open = !*open;
+        }
+        Popover::new(label("Overlay Option"), Bind::bound(open)).opened_by(&button).show(ui, |ui, _| {
+            Text::new(label("Overlay Option")).show(ui);
+            Field::new(label("Color:")).show(ui, |ui, _| {
+                Select::new(label("Color:"), Bind::bound(&mut *current), &colors)
+                    .picture(|c: &SelectionOverlayColor, cx: &ContentPainterCx, rect: egui::Rect| overlay_swatch(c, cx, rect))
+                    .show(ui);
+            });
+        });
+    });
+    if picked != app.ui.tool_options.selection_brush_overlay {
+        app.ui.tool_options.selection_brush_overlay = picked;
+    }
+}
+
+/// The Selection Brush's Opacity field, which its Enter puts the keyboard in (#20341).
+const SELECTION_BRUSH_OPACITY: DocKey = DocKey::new("photocraft.selection-brush-opacity");
+
+/// The Selection Brush (#16848): Add and Subtract (no New, no Intersect; Subtract is greyed while
+/// there is no selection), Opacity 1-100 % with a pop-up slider, then the brush field, whose picker
+/// holds Size and Hardness alone. Opacity, Size and Hardness are the tool's own brush, kept per tool.
+/// Enter on the canvas with no stroke puts the keyboard in Opacity with its value selected (#20341).
+fn selection_brush(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
+    crate::retouch_ui::settle_selection_brush_mode(app);
+    let selected = crate::tool_feedback::has_selection(app);
+    let modes = [Entry::new(false, label("Add")).icon(IconId::new("plus")), Entry::new(true, label("Subtract")).icon(IconId::new("minus")).enabled(selected)];
+    let subtract = crate::retouch_ui::selection_brush_subtracts(app);
+    if let Some(next) = Segmented::new(label("Selection Brush mode"), Bind::given(subtract), &modes).show(ui).value().copied() {
+        // A greyed Subtract takes no pick.
+        app.ui.tool_options.selection_brush_subtract = next && selected;
+    }
+    divider(ui);
+    let mut opacity = (app.session.tools.brush.opacity * 100.0).round();
+    let focus = app.ui.focus_selection_brush_opacity;
+    let out = crate::tools::option_cells::number(label("Opacity"), Bind::bound(&mut opacity), 1.0..=100.0)
+        .whole()
+        .unit("%")
+        .popup_slider()
+        .take_focus(SELECTION_BRUSH_OPACITY, focus)
+        .show(ui);
+    if out.focused {
+        app.ui.focus_selection_brush_opacity = false;
+    }
+    super::edit_brush(app, &out.events.map(|percent| percent / 100.0), |b, v| b.opacity = v);
+    if let Some(alert) = &out.out_of_range {
+        crate::tools::option_cells::range_alert(app, ui, alert);
+    }
+    crate::brush_picker::show_field(ui, app, true);
+    selection_brush_overlay(app, ui);
 }
 
 /// Shows the members of `tool`'s bar; false for a tool without selection members.
@@ -493,6 +596,7 @@ pub(super) fn members(app: &mut PhotocraftApp, ui: &mut egui::Ui, tool: Tool) ->
         Tool::RectMarquee | Tool::EllipseMarquee | Tool::SingleRowMarquee | Tool::SingleColumnMarquee => marquee(app, ui, tool),
         Tool::Lasso | Tool::PolygonLasso | Tool::MagneticLasso => lasso(app, ui, tool),
         Tool::MagicWand => wand(app, ui),
+        Tool::SelectionBrush => selection_brush(app, ui),
         _ => return false,
     }
     true
@@ -505,3 +609,11 @@ mod marquee_held_shift_mode_tests;
 #[cfg(test)]
 #[path = "../../marquee_feather_field_tests.rs"]
 mod feather_tests;
+
+#[cfg(test)]
+#[path = "../../selection_brush_options_tests.rs"]
+mod selection_brush_options_tests;
+
+#[cfg(test)]
+#[path = "../../selection_brush_overlay_tests.rs"]
+mod selection_brush_overlay_tests;
