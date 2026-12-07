@@ -873,8 +873,9 @@ pub(crate) fn analyze_sculpt(
     // give it: landmark 10 sits in the hair or on the forehead depending on the photo, and
     // the boundary itself dips and rises between the temples. The face parser's Skin plane
     // traces that boundary (the same model the portrait pipeline trusts as hairline-level);
-    // it is optional, so without it the row keeps the landmark band and reports itself
-    // approximate. Face only: Body never uses the curve.
+    // without it the six-class tier's face-skin takes over (`hairline_curve`'s fallback),
+    // and with neither the row keeps the landmark band and reports itself approximate.
+    // Face only: Body never uses the curve.
     let hairline = if kind == SculptKind::Face {
         let ring = face_ring.or_else(|| oval_box(&analysis.landmarks).map(|r| expanded(r, doc.size.width, doc.size.height, RING_MARGIN)));
         ring.and_then(|ring| hairline_curve(doc, target, sample_all, ring, &analysis.landmarks, ctx))
@@ -884,14 +885,19 @@ pub(crate) fn analyze_sculpt(
     Ok(SculptAnalysis { analysis: Arc::new(analysis), face, hairline })
 }
 
-/// The visible hairline over a face crop, from the optional face parser: its class-1 Skin
-/// plane, traced into document pixels by `photocraft_algo::face_sculpt::trace_hairline`.
-/// `None` without a usable model, or when the crop has no forehead skin to follow (bangs
-/// down to the brows, a turned-away face); the Hairline row then stays approximate.
+/// The visible hairline over a face crop: a Skin plane traced into document pixels by
+/// `photocraft_algo::face_sculpt::trace_hairline`. The face parser's Skin plane is the
+/// preferred source (hairline-accurate, the model the portrait pipeline trusts at this
+/// level); without it — the mobile build ships no parser (`docs/fork/models.md`'s licence
+/// wall) — the six-class tier's face-skin plane takes over, so the Hairline row keeps a
+/// semantic answer wherever a model at all exists. `None` without either model, or when
+/// the crop has no forehead skin to follow (bangs down to the brows, a turned-away face);
+/// the Hairline row then stays approximate.
 ///
-/// The crop is the same ring the second mesh pass used, so the parser sees the face the
-/// landmarks describe. No person gate: the forehead's own skin plane needs no matte, and
-/// the Face path deliberately has no person stage.
+/// The crop is the same ring the second mesh pass used, so both models see the face the
+/// landmarks describe — face-dominant framing is what the six-class tier assumes too (it
+/// is selfie-framing trained). No person gate: the forehead's own skin plane needs no
+/// matte, and the Face path deliberately has no person stage.
 fn hairline_curve(
     doc: &Arc<Document>,
     target: Option<photocraft_doc::LayerId>,
@@ -906,18 +912,415 @@ fn hairline_curve(
             if area.is_empty() {
                 return None;
             }
+            let enough = |skin: &[f32]| skin.iter().fold(0.0f32, |m, v| m.max(*v)) >= 0.5;
+            // The parser first: its Skin plane is the finer answer where it exists.
             let step = photocraft_algo::segment::scale_for(area, photocraft_ml::PARSING_SIDE * photocraft_ml::PARSING_SIDE);
             let img = smp.rgb_scaled(area, step);
-            let probs = photocraft_ml::parsing_probs(&img.px, img.w, img.h)?;
-            let skin = photocraft_portrait::parsing::region_planes(&probs.planes, probs.w, probs.h)
+            if let Some(probs) = photocraft_ml::parsing_probs(&img.px, img.w, img.h) {
+                if let Some(skin) = photocraft_portrait::parsing::region_planes(&probs.planes, probs.w, probs.h)
+                    .into_iter()
+                    .find_map(|(region, mask)| (region == photocraft_portrait::Region::Skin).then_some(mask))
+                    && enough(&skin)
+                {
+                    return photocraft_algo::face_sculpt::trace_hairline(&skin, probs.w, probs.h, area, landmarks);
+                }
+            }
+            // The six-class tier's face-skin (class 3) is the fallback: coarser (256²),
+            // but a semantic forehead answer wherever the parser is missing.
+            let step = photocraft_algo::segment::scale_for(area, photocraft_ml::body::BODY_SIDE * photocraft_ml::body::BODY_SIDE);
+            let img = smp.rgb_scaled(area, step);
+            let skin = photocraft_ml::body::body_probs(&img.px, img.w, img.h)?
                 .into_iter()
-                .find_map(|(region, mask)| (region == photocraft_portrait::Region::Skin).then_some(mask))?;
-            if skin.iter().fold(0.0f32, |m, v| m.max(*v)) < 0.5 {
+                .nth(photocraft_ml::body::FACE_SKIN)?;
+            if !enough(&skin) {
                 return None;
             }
-            photocraft_algo::face_sculpt::trace_hairline(&skin, probs.w, probs.h, area, landmarks)
+            photocraft_algo::face_sculpt::trace_hairline(&skin, img.w, img.h, area, landmarks)
         })
     })
+}
+
+// ---------------------------------------------------------------- hair fill
+
+/// What `portrait.hairFill` fills: the parting line the hairstyle opened (`parting`) or
+/// every sparse pocket the hair's interior shows (`volume`). The split is the mask's
+/// source, and the two overlap by design: the parting is a *skin* strip the hair
+/// surrounds (the six-class tier's Skin plane finds it), thinning is any enclosed
+/// non-hair pocket — so the volume ask on a parted hairstyle fills the parting too,
+/// while the parting ask stays surgical. The fill itself is Content-Aware Fill's
+/// PatchMatch completion (`photocraft_algo::inpaint`) with the sampling map pinned to
+/// the hair: `Source` where the hair plane reads, `Known` on the person, `Void` past the
+/// silhouette — the copy can only ever be hair, never skin or backdrop.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum HairFillKind {
+    Parting,
+    Volume,
+}
+
+impl HairFillKind {
+    fn parse(p: &Value) -> Result<Self> {
+        match p.get("kind").and_then(Value::as_str).unwrap_or("parting") {
+            "parting" => Ok(Self::Parting),
+            "volume" => Ok(Self::Volume),
+            other => Err(EngineError::BadParams {
+                cmd: "portrait.hairFill".into(),
+                msg: format!("`kind` is \"parting\" or \"volume\", not {other:?}"),
+            }),
+        }
+    }
+
+    fn stage_label(self) -> &'static str {
+        match self {
+            Self::Parting => "Finding the parting",
+            Self::Volume => "Finding sparse hair",
+        }
+    }
+
+    fn miss(self) -> EngineError {
+        EngineError::Other(match self {
+            Self::Parting => "no hair parting found: the skin strip the hair surrounds is the ask, and none reads".into(),
+            Self::Volume => "no sparse hair found: the hair's interior shows no enclosed pocket".into(),
+        })
+    }
+}
+
+/// `mask` grown by `r` cells with a square structuring element: two box passes over the
+/// whole grid (simple and predictable; these planes are the person-bounds crop, not the
+/// document). A local shape of algo's `square_dilate`, which is crate-private there and
+/// the hair fill is the engine's only morphology consumer.
+fn dilate_bool(mask: &[bool], w: usize, h: usize, r: usize) -> Vec<bool> {
+    if r == 0 || mask.len() != w.saturating_mul(h) {
+        return mask.to_vec();
+    }
+    let mut tmp = vec![false; mask.len()];
+    for y in 0..h {
+        let row = y * w;
+        for x in 0..w {
+            let x0 = x.saturating_sub(r);
+            let x1 = (x + r + 1).min(w);
+            tmp[row + x] = mask[row + x0..row + x1].iter().any(|&b| b);
+        }
+    }
+    let mut out = vec![false; mask.len()];
+    for y in 0..h {
+        let y0 = y.saturating_sub(r);
+        let y1 = (y + r + 1).min(h);
+        for x in 0..w {
+            out[y * w + x] = (y0..y1).any(|yy| tmp[yy * w + x]);
+        }
+    }
+    out
+}
+
+/// The half-open bounding box `(x0, y0, x1, y1)` of the set cells, or `None` when empty.
+fn plane_bounds(mask: &[bool], w: usize, h: usize) -> Option<(usize, usize, usize, usize)> {
+    let (mut x0, mut y0, mut x1, mut y1) = (usize::MAX, usize::MAX, 0, 0);
+    for y in 0..h {
+        for x in 0..w {
+            if mask[y * w + x] {
+                x0 = x0.min(x);
+                y0 = y0.min(y);
+                x1 = x1.max(x + 1);
+                y1 = y1.max(y + 1);
+            }
+        }
+    }
+    (x1 > 0).then_some((x0, y0, x1, y1))
+}
+
+/// 4-connected components of `mask` (BFS), the ones under `min_area` cells dropped.
+fn components_of(mask: &[bool], w: usize, h: usize, min_area: usize) -> Vec<Vec<usize>> {
+    let n = w.saturating_mul(h);
+    let mut seen = vec![false; n];
+    let mut out = Vec::new();
+    for start in 0..n {
+        if !mask[start] || seen[start] {
+            continue;
+        }
+        let mut comp = Vec::new();
+        let mut stack = vec![start];
+        seen[start] = true;
+        while let Some(i) = stack.pop() {
+            comp.push(i);
+            let (x, y) = (i % w, i / w);
+            for (nx, ny) in [(x + 1, y), (x.wrapping_sub(1), y), (x, y + 1), (x, y.saturating_sub(1))] {
+                if nx < w && ny < h {
+                    let j = ny * w + nx;
+                    if mask[j] && !seen[j] {
+                        seen[j] = true;
+                        stack.push(j);
+                    }
+                }
+            }
+        }
+        if comp.len() >= min_area {
+            out.push(comp);
+        }
+    }
+    out
+}
+
+/// The parting's hole: skin strips the hair surrounds. Candidates are the skin plane's
+/// on-cells near the hair (a parting may open onto the silhouette's edge); each
+/// candidate component earns the hole only when its own dilated ring reads mostly hair —
+/// a real parting is hair on both sides, while the forehead–hair boundary's ring reads
+/// half face and drops. The kept strips widen by a few cells so the fill takes the
+/// strip's rim with it. Returns the hole (rect-local booleans) and its pixel count.
+fn parting_hole(hair: &[f32], skin: &[f32], w: usize, h: usize) -> Option<(Vec<bool>, usize)> {
+    let n = w.saturating_mul(h);
+    let hair_b: Vec<bool> = hair.iter().map(|&v| v >= 0.5).collect();
+    let (hx0, hy0, hx1, hy1) = plane_bounds(&hair_b, w, h)?;
+    let scale = (hx1 - hx0).min(hy1 - hy0).max(16);
+    let near_hair = dilate_bool(&hair_b, w, h, (scale / 16).clamp(3, 24));
+    let cand: Vec<bool> = (0..n).map(|i| skin[i] >= 0.5 && near_hair[i] && !hair_b[i]).collect();
+    let ring_r = (scale / 12).clamp(4, 32);
+    let widen = (scale / 48).clamp(1, 6);
+    let mut hole = vec![false; n];
+    for comp in components_of(&cand, w, h, 16) {
+        let mut cm = vec![false; n];
+        for &i in &comp {
+            cm[i] = true;
+        }
+        let ring = dilate_bool(&cm, w, h, ring_r);
+        let (mut on, mut total) = (0usize, 0usize);
+        for i in 0..n {
+            if ring[i] && !cm[i] {
+                total += 1;
+                if hair_b[i] {
+                    on += 1;
+                }
+            }
+        }
+        if total > 0 && on * 4 >= total * 3 {
+            for &i in &comp {
+                hole[i] = true;
+            }
+        }
+    }
+    let widened = dilate_bool(&hole, w, h, widen);
+    let count = widened.iter().filter(|&&b| b).count();
+    (count >= 16).then_some((widened, count))
+}
+
+/// The thinning hole: non-hair pockets fully enclosed by the hair — flood from the work
+/// rect's border over the complement; what the flood never reaches and the hair's own
+/// proximity still covers is the ask. Specks drop (a stray cell is not thinning) and so
+/// does a pocket larger than a third of the hair (that is short hair or a misread, and
+/// PatchMatch would fabricate half a head). Same return shape as [`parting_hole`].
+fn volume_hole(hair: &[f32], w: usize, h: usize) -> Option<(Vec<bool>, usize)> {
+    let n = w.saturating_mul(h);
+    let hair_b: Vec<bool> = hair.iter().map(|&v| v >= 0.5).collect();
+    let (hx0, hy0, hx1, hy1) = plane_bounds(&hair_b, w, h)?;
+    let scale = (hx1 - hx0).min(hy1 - hy0).max(16);
+    let near_hair = dilate_bool(&hair_b, w, h, (scale / 16).clamp(3, 24));
+    // Flood the complement from the rect's border ring (the work rect is the person
+    // bounds, so its border ring reads background/shoulders — everything open).
+    let mut outside = vec![false; n];
+    let mut stack: Vec<usize> = (0..n).filter(|&i| !hair_b[i] && (i < w || i >= n - w || i % w == 0 || (i + 1) % w == 0)).collect();
+    for &i in &stack {
+        outside[i] = true;
+    }
+    while let Some(i) = stack.pop() {
+        let (x, y) = (i % w, i / w);
+        for (nx, ny) in [(x + 1, y), (x.wrapping_sub(1), y), (x, y + 1), (x, y.saturating_sub(1))] {
+            if nx < w && ny < h {
+                let j = ny * w + nx;
+                if !hair_b[j] && !outside[j] {
+                    outside[j] = true;
+                    stack.push(j);
+                }
+            }
+        }
+    }
+    let min_area = ((scale / 16).saturating_mul(scale / 16)).clamp(64, 4096);
+    let hair_area = hair_b.iter().filter(|&&b| b).count();
+    let cand: Vec<bool> = (0..n).map(|i| !hair_b[i] && !outside[i] && near_hair[i]).collect();
+    let mut hole = vec![false; n];
+    let mut count = 0usize;
+    for comp in components_of(&cand, w, h, min_area) {
+        if comp.len() * 3 >= hair_area {
+            continue;
+        }
+        for &i in &comp {
+            hole[i] = true;
+        }
+        count += comp.len();
+    }
+    (count >= 16).then_some((hole, count))
+}
+
+/// The fill's own answer: the pixels to add (transparent everywhere but the hole) and the
+/// hole as the layer's mask, so the slider-less edit stays a normal, hideable layer.
+struct HairFill {
+    surface: photocraft_raster::Surface,
+    hole: photocraft_raster::Surface,
+    pixels: usize,
+}
+
+/// The work stage behind `portrait.hairFill`: person, six-class regions, the kind's hole,
+/// then the PatchMatch completion over a crop window around the hole. The work size caps
+/// at [`HAIR_FILL_SIDE`]² — the completion's cost is the crop's, never the photo's.
+const HAIR_FILL_SIDE: usize = 512;
+
+fn hair_fill_work(
+    doc: &Arc<Document>,
+    target: Option<photocraft_doc::LayerId>,
+    sample_all: bool,
+    kind: HairFillKind,
+    ctx: &crate::jobs::JobCtx,
+) -> Result<HairFill> {
+    let Some(person) = person_surface(doc, target, sample_all, ctx)? else {
+        return Err(EngineError::Other("no person found".into()));
+    };
+    let (dw, dh) = (doc.size.width as usize, doc.size.height as usize);
+    let rect = {
+        let bounds = person.content_bounds();
+        if bounds.is_empty() {
+            return Err(EngineError::Other("no person found".into()));
+        }
+        expanded(bounds, dw as u32, dh as u32, 1.15).intersect(&photocraft_geom::Rect::new(0, 0, dw as i32, dh as i32))
+    };
+    let regions = ctx.stage(0.25, 0.45, "Segmenting hair", |_| {
+        let mut found = body_regions(doc, target, sample_all, &person);
+        found.retain(|(r, _)| matches!(r, photocraft_portrait::Region::Hair | photocraft_portrait::Region::Skin));
+        (!found.is_empty()).then_some(found)
+    })
+    .ok_or_else(|| EngineError::Other("no hair regions: selfiemulticlass.onnx is not in PHOTOCRAFT_MODELS_DIR (docs/fork/models.md)".into()))?;
+    let hair = regions
+        .iter()
+        .find(|(r, _)| *r == photocraft_portrait::Region::Hair)
+        .map(|(_, s)| s)
+        .ok_or_else(|| EngineError::Other("no hair region read: the six-class tier answered without a hair class".into()))?;
+    let (rw, rh) = (rect.width() as usize, rect.height() as usize);
+    let hair_p = hair.read_region(rect);
+    let skin_p = regions
+        .iter()
+        .find(|(r, _)| *r == photocraft_portrait::Region::Skin)
+        .map(|(_, s)| s.read_region(rect));
+    let person_p = person.read_region(rect);
+    let (hole, hole_px) = ctx
+        .stage(0.45, 0.6, kind.stage_label(), |_| match kind {
+            HairFillKind::Parting => {
+                let Some(skin_p) = skin_p.as_deref() else { return None };
+                parting_hole(&hair_p, skin_p, rw, rh)
+            }
+            HairFillKind::Volume => volume_hole(&hair_p, rw, rh),
+        })
+        .ok_or_else(|| kind.miss())?;
+    // The crop window: the hole's box grown so the completion sees the strands around it,
+    // capped to the work size (a box the cap clips is grown about its centre instead —
+    // `scale_for` downsamples, the hole's own detail must not go with it).
+    let (x0, y0, x1, y1) = plane_bounds(&hole, rw, rh).ok_or_else(|| kind.miss())?;
+    let margin = (x1 - x0).max(y1 - y0).max(48) + 64;
+    let crop = photocraft_geom::Rect::new(
+        (rect.x0 + x0 as i32 - margin as i32).max(0),
+        (rect.y0 + y0 as i32 - margin as i32).max(0),
+        (rect.x0 + x1 as i32 + margin as i32).min(dw as i32),
+        (rect.y0 + y1 as i32 + margin as i32).min(dh as i32),
+    );
+    let fill = ctx
+        .stage(0.6, 0.95, "Filling from the hair", |ctl| {
+            with_doc_sampler(doc, target, sample_all, |smp, _| -> std::result::Result<Option<(Vec<f32>, Vec<f32>, usize, usize)>, photocraft_raster::Cancelled> {
+                let step = photocraft_algo::segment::scale_for(crop, HAIR_FILL_SIDE * HAIR_FILL_SIDE);
+                let img = smp.rgb_scaled(crop, step);
+                let (cw, ch) = (img.w, img.h);
+                let up = |s: &photocraft_raster::Surface| {
+                    let p = s.read_region(crop);
+                    photocraft_ml::resize_mask(&p, crop.width() as usize, crop.height() as usize, cw, ch)
+                };
+                let Some(hair_c) = up(hair) else { return Ok(None) };
+                let Some(person_c) = up(&person) else { return Ok(None) };
+                let mut hole_surface = photocraft_raster::Surface::with_default(photocraft_doc::PixelFormat::GRAY8, &[0.0]);
+                let hole_f: Vec<f32> = hole.iter().map(|&b| if b { 1.0 } else { 0.0 }).collect();
+                hole_surface.write_region(rect, &hole_f);
+                let Some(hole_c) = photocraft_ml::resize_mask(&hole_surface.read_region(crop), crop.width() as usize, crop.height() as usize, cw, ch)
+                else {
+                    return Ok(None);
+                };
+                // The sampling map is the ask's teeth: hair copies, person agrees,
+                // backdrop neither.
+                let px: Vec<photocraft_algo::inpaint::Px> = (0..cw * ch)
+                    .map(|i| {
+                        if hole_c[i] >= 0.5 {
+                            photocraft_algo::inpaint::Px::Hole
+                        } else if hair_c[i] >= 0.5 {
+                            photocraft_algo::inpaint::Px::Source
+                        } else if person_c[i] >= 0.5 {
+                            photocraft_algo::inpaint::Px::Known
+                        } else {
+                            photocraft_algo::inpaint::Px::Void
+                        }
+                    })
+                    .collect();
+                let params = photocraft_algo::inpaint::CompleteParams::default();
+                // `img.px` is a plane of RGB triples; the completion reads interleaved floats.
+                let mut img_f = Vec::with_capacity(cw * ch * 3);
+                for p in &img.px {
+                    img_f.extend_from_slice(p);
+                }
+                let out = photocraft_algo::inpaint::complete_masked(cw, ch, 3, &img_f, &px, &params, ctl)?;
+                Ok(out.map(|filled| (filled, hole_c, cw, ch)))
+            })
+        })
+        .map_err(|_| EngineError::Cancelled)?
+        .ok_or_else(|| kind.miss())?;
+    let (filled, hole_c, cw, chh) = fill;
+    // The layer: RGBA, transparent past the hole — the composite only ever shows the fill.
+    let mut rgba = vec![0.0f32; dw * dh * 4];
+    for cy in 0..chh {
+        for cx in 0..cw {
+            let i = cy * cw + cx;
+            if hole_c[i] < 0.5 {
+                continue;
+            }
+            let dx = crop.x0 + cx as i32;
+            let dy = crop.y0 + cy as i32;
+            if dx < 0 || dy < 0 || dx >= dw as i32 || dy >= dh as i32 {
+                continue;
+            }
+            let o = (dy as usize * dw + dx as usize) * 4;
+            rgba[o..o + 3].copy_from_slice(&filled[i * 3..i * 3 + 3]);
+            rgba[o + 3] = 1.0;
+        }
+    }
+    let mut surface = photocraft_raster::Surface::with_default(photocraft_doc::PixelFormat::RGBA8, &[0.0, 0.0, 0.0, 0.0]);
+    surface.write_region(photocraft_geom::Rect::new(0, 0, dw as i32, dh as i32), &rgba);
+    let mut hole_surface = photocraft_raster::Surface::with_default(photocraft_doc::PixelFormat::GRAY8, &[0.0]);
+    hole_surface.write_region(rect, &hole.iter().map(|&b| if b { 1.0 } else { 0.0 }).collect::<Vec<f32>>());
+    Ok(HairFill { surface, hole: hole_surface, pixels: hole_px })
+}
+
+/// `portrait.hairFill`: the parting line and the sparse pockets, filled from the hair's
+/// own texture. One history step; the fill lands as its own masked layer, so hiding it
+/// undoes the ask without touching the history.
+fn hair_fill(s: &mut Session, p: &Value) -> Result<Value> {
+    let kind = HairFillKind::parse(p)?;
+    let sample_all = p.get("sampleAllLayers").and_then(Value::as_bool).unwrap_or(false);
+    let st = s.active().ok_or(EngineError::NoDocument)?;
+    let mut target = st.active_layer;
+    if p.get("layer").is_some() {
+        target = Some(crate::commands::layer_param(s, p)?);
+    }
+    let target = target.filter(|l| !sample_all && st.doc.layer(*l).and_then(photocraft_doc::Layer::surface).is_some());
+    let doc = Arc::clone(&st.doc);
+    let (width, height) = (doc.size.width, doc.size.height);
+    let t0 = crate::photo_cmds::Stopwatch::start();
+    crate::jobs::run(
+        s,
+        "Hair Fill",
+        true,
+        move |ctx| hair_fill_work(&doc, target, sample_all, kind, ctx),
+        move |s, filled| {
+            let id = s.edit("Hair Fill", |doc, active| {
+                let mut layer = Layer::new("Hair Fill".to_string(), LayerContent::Raster(filled.surface));
+                layer.mask = Some(crate::commands::mask_at_depth(LayerMask { surface: filled.hole, ..LayerMask::reveal_all() }, doc.depth)?);
+                let id = crate::layer_place::insert_new(doc, *active, layer, crate::layer_place::Place::Auto);
+                *active = Some(id);
+                Ok(id)
+            })?;
+            Ok(json!({"layer": id.0, "filled": filled.pixels, "kind": match kind { HairFillKind::Parting => "parting", HairFillKind::Volume => "volume" }, "width": width, "height": height, "ms": t0.ms()}))
+        },
+    )
 }
 
 /// `portrait.analyze`'s answer: the anchors in the sculpt commands' stored shape, the Body
@@ -1339,6 +1742,16 @@ pub fn specs() -> Vec<CommandSpec> {
             enabled,
             run: analyze,
             journal: false,
+        },
+        CommandSpec {
+            id: "portrait.hairFill",
+            label: "Hair Fill…",
+            menu: &["Filter"],
+            shortcut: None,
+            params: r##"{"kind":"parting"|"volume"="parting","layer":id?,"sampleAllLayers":bool=false} → {layer,filled,kind,width,height,ms} (fills the hair's own gaps from the hair's texture: `parting` = the skin strip the hair surrounds (the six-class tier's Skin plane finds it), `volume` = every sparse pocket the hair's interior shows. The completion is Content-Aware Fill's PatchMatch with the sampling map pinned to the hair — copies only ever come from the hair plane, never skin or backdrop — over a crop window around the gap, capped to 512². Lands as its own masked pixel layer above the target: hide or delete it to undo the ask without touching the history. `selfiemulticlass.onnx` in the models dir is required)"##,
+            enabled,
+            run: hair_fill,
+            journal: true,
         },
     ]
 }
@@ -2248,6 +2661,79 @@ mod tests {
         assert!(!crate::session().is_enabled(CMD));
         assert!(crate::session().execute(CMD, json!({})).is_err());
     }
+    // ---- hair fill: the pure mask builders (no models; the planes are synthetic)
+
+    /// 160×160: hair fills the top half, face skin the bottom — their boundary is the
+    /// hairline band the ring ratio must drop. A 6px skin slit down the middle of the
+    /// hair (the parting) is the strip the ask keeps.
+    #[test]
+    fn parting_keeps_a_strip_the_hair_surrounds_and_drops_the_hairline_band() {
+        let (w, h) = (160usize, 160usize);
+        let mut hair = vec![0.0f32; w * h];
+        let mut skin = vec![0.0f32; w * h];
+        for y in 0..h {
+            for x in 0..w {
+                if y < 80 {
+                    hair[y * w + x] = 1.0;
+                } else {
+                    skin[y * w + x] = 1.0;
+                }
+            }
+        }
+        // The parting: a slit down the hair, ending well above the boundary so the
+        // strip's own ring reads hair on every side.
+        for y in 20..60 {
+            for x in 76..82 {
+                hair[y * w + x] = 0.0;
+                skin[y * w + x] = 1.0;
+            }
+        }
+        let (hole, px) = parting_hole(&hair, &skin, w, h).expect("the parting fills");
+        assert!(px > 40, "the slit lands in the hole: {px}");
+        assert!(hole[40 * w + 78], "the slit's centre fills");
+        // The hairline band: skin beside hair at y=80.., columns far from the slit.
+        assert!(!hole[84 * w + 8], "the hairline band does not fill");
+        assert!(!hole[84 * w + 150], "the hairline band does not fill");
+    }
+
+    /// An enclosed gap fills; a notch open to the border does not (the flood walks out
+    /// through it, so it is not "surrounded" and there is no hair to fill it from).
+    #[test]
+    fn volume_finds_an_enclosed_pocket_and_ignores_an_open_notch() {
+        let (w, h) = (160usize, 160usize);
+        let mut hair = vec![1.0f32; w * h];
+        for y in 60..72 {
+            for x in 60..72 {
+                hair[y * w + x] = 0.0;
+            }
+        }
+        for y in 100..112 {
+            for x in 0..14 {
+                hair[y * w + x] = 0.0;
+            }
+        }
+        let (hole, px) = volume_hole(&hair, w, h).expect("the pocket fills");
+        assert!(hole[65 * w + 65], "the enclosed pocket fills");
+        assert!(!hole[105 * w + 5], "the open notch does not fill");
+        assert!(px >= 100, "the pocket's own cells are in the hole: {px}");
+    }
+
+    /// The command wiring smokes with the model placed: person + six-class stages run on
+    /// the disc and the ask ends honestly — the disc's six-class answer carries no hair
+    /// region to fill from, which is the error the ask must carry (not a panic, not a
+    /// wrong layer). The real-photo semantics are docs/fork's dump/probe convention.
+    #[test]
+    fn hair_fill_smokes_when_the_model_is_placed() {
+        if std::env::var_os("PHOTOCRAFT_MODELS_DIR").is_none_or(|d| !std::path::Path::new(&d).join("selfiemulticlass.onnx").is_file()) {
+            eprintln!("skipping: no selfiemulticlass.onnx in PHOTOCRAFT_MODELS_DIR");
+            return;
+        }
+        let (mut s, _) = disc();
+        let err = s.execute("portrait.hairFill", json!({"kind": "volume"})).unwrap_err();
+        assert!(err.to_string().contains("hair"), "the ask ends honestly: {err}");
+        assert_eq!(s.active().unwrap().doc.layers.len(), 1, "nothing lands without a hole");
+    }
+
 }
 
 /// The foundation layer's acceptance: a real photo's analysis carries the 33 body-pose

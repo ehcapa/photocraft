@@ -238,6 +238,9 @@ pub fn has_dialog(command: &str) -> bool {
             command,
             "image.trim"
                 | "portrait.create"
+                // Hair Fill's kind picker (parting/volume) needs the schema dialog; a run that
+                // finds no gap answers "no parting found" / "no sparse pocket found" as an error.
+                | "portrait.hairFill"
                 // Rotate Canvas has no preview, as in the reference application (#14462).
                 | "image.rotation.arbitrary"
                 | "view.proofSetup"

@@ -8,8 +8,9 @@ use serde_json::json;
 
 use crate::PhotocraftApp;
 
-/// Not measured on a locked layer: kept as they are today.
-const UNMEASURED: [&str; 2] = ["filter.lastFilter", "filter.render.lightingEffects"];
+/// Not measured on a locked layer: kept as they are today. `portrait.hairFill` is the fork's own
+/// addition — it reads the layer's pixels but writes a new layer above it, so a lock doesn't block it.
+const UNMEASURED: [&str; 3] = ["filter.lastFilter", "filter.render.lightingEffects", "portrait.hairFill"];
 /// Available in Photoshop with either lock on a pixel layer.
 const RENDER_KEPT: [&str; 3] = ["filter.render.flame", "filter.render.pictureFrame", "filter.render.tree"];
 const CONVERT: &str = "filter.convertForSmartFilters";

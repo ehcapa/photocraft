@@ -610,6 +610,9 @@ pub static CATALOG: &[(&[&str], &str, Option<&str>, &str)] = &[
     (&["Filter"], "Liquify…", Some("Cmd+Shift+X"), "filter.liquify"),
     (&["Filter"], "Body Sculpt…", None, "filter.bodySculpt"),
     (&["Filter"], "Face Sculpt…", None, "filter.faceSculpt"),
+    // The fork's hair-gap fill: the multiclass tier finds the parting/volume gaps, the pinned
+    // PatchMatch completion fills them from the hair's own texture (docs/fork, portrait_cmds).
+    (&["Filter"], "Hair Fill…", None, "portrait.hairFill"),
     (&["Filter"], "Vanishing Point…", Some("Cmd+Alt+V"), "filter.vanishingPoint"),
     (&["Filter"], "---", None, "---"),
     (&["Filter", "Blur"], "Average", None, "filter.blur.average"),
