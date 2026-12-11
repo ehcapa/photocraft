@@ -822,10 +822,9 @@ fn params_contain_ambient_path(id: &str, params: &Value) -> bool {
         _ => &[],
     };
     keys.iter().any(|key| {
-        params
-            .get(*key)
-            .and_then(Value::as_str)
-            .is_some_and(|value| if matches!(*key, "file" | "mapPath" | "profilePath" | "path" | "reference") { !value.is_empty() } else { looks_like_path(value) })
+        params.get(*key).and_then(Value::as_str).is_some_and(|value| {
+            if matches!(*key, "file" | "mapPath" | "profilePath" | "path" | "reference") { !value.is_empty() } else { looks_like_path(value) }
+        })
     })
 }
 

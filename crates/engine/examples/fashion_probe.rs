@@ -198,8 +198,7 @@ fn report_rings(planes: &[Vec<f32>], ow: usize, oh: usize, to_out: impl Fn(usize
             py0 = py0.min(*y);
             py1 = py1.max(*y);
         }
-        let (bx0, bx1, by0, by1) =
-            (px0.floor().max(0.0) as usize, (px1.ceil() as usize).min(ow), py0.floor().max(0.0) as usize, (py1.ceil() as usize).min(oh));
+        let (bx0, bx1, by0, by1) = (px0.floor().max(0.0) as usize, (px1.ceil() as usize).min(ow), py0.floor().max(0.0) as usize, (py1.ceil() as usize).min(oh));
         let mut n = 0usize;
         let mut sums = [0.0f64; CLASSES];
         for y in by0..by1 {

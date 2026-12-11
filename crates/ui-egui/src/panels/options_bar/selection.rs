@@ -614,7 +614,8 @@ pub(crate) fn smart_selection(app: &mut PhotocraftApp, ui: &mut egui::Ui, tool: 
 fn smart_selection_extras(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
     Row::new().show(ui, |ui, cx| {
         let open = &mut cx.memory.shown::<SmartExtrasOpen>(cx.id).0;
-        let button = IconButton::new(IconId::new("settings")).label(label("Smart selection options")).popup(PopupKind::Dialog).expanded(*open).show(ui).response;
+        let button =
+            IconButton::new(IconId::new("settings")).label(label("Smart selection options")).popup(PopupKind::Dialog).expanded(*open).show(ui).response;
         if clicked(&button) {
             *open = !*open;
         }

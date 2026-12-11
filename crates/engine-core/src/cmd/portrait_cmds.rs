@@ -916,22 +916,19 @@ fn hairline_curve(
             // The parser first: its Skin plane is the finer answer where it exists.
             let step = photocraft_algo::segment::scale_for(area, photocraft_ml::PARSING_SIDE * photocraft_ml::PARSING_SIDE);
             let img = smp.rgb_scaled(area, step);
-            if let Some(probs) = photocraft_ml::parsing_probs(&img.px, img.w, img.h) {
-                if let Some(skin) = photocraft_portrait::parsing::region_planes(&probs.planes, probs.w, probs.h)
+            if let Some(probs) = photocraft_ml::parsing_probs(&img.px, img.w, img.h)
+                && let Some(skin) = photocraft_portrait::parsing::region_planes(&probs.planes, probs.w, probs.h)
                     .into_iter()
                     .find_map(|(region, mask)| (region == photocraft_portrait::Region::Skin).then_some(mask))
-                    && enough(&skin)
-                {
-                    return photocraft_algo::face_sculpt::trace_hairline(&skin, probs.w, probs.h, area, landmarks);
-                }
+                && enough(&skin)
+            {
+                return photocraft_algo::face_sculpt::trace_hairline(&skin, probs.w, probs.h, area, landmarks);
             }
             // The six-class tier's face-skin (class 3) is the fallback: coarser (256²),
             // but a semantic forehead answer wherever the parser is missing.
             let step = photocraft_algo::segment::scale_for(area, photocraft_ml::body::BODY_SIDE * photocraft_ml::body::BODY_SIDE);
             let img = smp.rgb_scaled(area, step);
-            let skin = photocraft_ml::body::body_probs(&img.px, img.w, img.h)?
-                .into_iter()
-                .nth(photocraft_ml::body::FACE_SKIN)?;
+            let skin = photocraft_ml::body::body_probs(&img.px, img.w, img.h)?.into_iter().nth(photocraft_ml::body::FACE_SKIN)?;
             if !enough(&skin) {
                 return None;
             }
@@ -962,10 +959,7 @@ impl HairFillKind {
         match p.get("kind").and_then(Value::as_str).unwrap_or("parting") {
             "parting" => Ok(Self::Parting),
             "volume" => Ok(Self::Volume),
-            other => Err(EngineError::BadParams {
-                cmd: "portrait.hairFill".into(),
-                msg: format!("`kind` is \"parting\" or \"volume\", not {other:?}"),
-            }),
+            other => Err(EngineError::BadParams { cmd: "portrait.hairFill".into(), msg: format!("`kind` is \"parting\" or \"volume\", not {other:?}") }),
         }
     }
 
@@ -1162,6 +1156,10 @@ struct HairFill {
 /// at [`HAIR_FILL_SIDE`]² — the completion's cost is the crop's, never the photo's.
 const HAIR_FILL_SIDE: usize = 512;
 
+/// What the completion hands back inside its stage: the filled RGB plane, the hole's mask at
+/// the work size, and that size.
+type HairFillOut = Option<(Vec<f32>, Vec<f32>, usize, usize)>;
+
 fn hair_fill_work(
     doc: &Arc<Document>,
     target: Option<photocraft_doc::LayerId>,
@@ -1180,12 +1178,13 @@ fn hair_fill_work(
         }
         expanded(bounds, dw as u32, dh as u32, 1.15).intersect(&photocraft_geom::Rect::new(0, 0, dw as i32, dh as i32))
     };
-    let regions = ctx.stage(0.25, 0.45, "Segmenting hair", |_| {
-        let mut found = body_regions(doc, target, sample_all, &person);
-        found.retain(|(r, _)| matches!(r, photocraft_portrait::Region::Hair | photocraft_portrait::Region::Skin));
-        (!found.is_empty()).then_some(found)
-    })
-    .ok_or_else(|| EngineError::Other("no hair regions: selfiemulticlass.onnx is not in PHOTOCRAFT_MODELS_DIR (docs/fork/models.md)".into()))?;
+    let regions = ctx
+        .stage(0.25, 0.45, "Segmenting hair", |_| {
+            let mut found = body_regions(doc, target, sample_all, &person);
+            found.retain(|(r, _)| matches!(r, photocraft_portrait::Region::Hair | photocraft_portrait::Region::Skin));
+            (!found.is_empty()).then_some(found)
+        })
+        .ok_or_else(|| EngineError::Other("no hair regions: selfiemulticlass.onnx is not in PHOTOCRAFT_MODELS_DIR (docs/fork/models.md)".into()))?;
     let hair = regions
         .iter()
         .find(|(r, _)| *r == photocraft_portrait::Region::Hair)
@@ -1193,15 +1192,11 @@ fn hair_fill_work(
         .ok_or_else(|| EngineError::Other("no hair region read: the six-class tier answered without a hair class".into()))?;
     let (rw, rh) = (rect.width() as usize, rect.height() as usize);
     let hair_p = hair.read_region(rect);
-    let skin_p = regions
-        .iter()
-        .find(|(r, _)| *r == photocraft_portrait::Region::Skin)
-        .map(|(_, s)| s.read_region(rect));
-    let person_p = person.read_region(rect);
+    let skin_p = regions.iter().find(|(r, _)| *r == photocraft_portrait::Region::Skin).map(|(_, s)| s.read_region(rect));
     let (hole, hole_px) = ctx
         .stage(0.45, 0.6, kind.stage_label(), |_| match kind {
             HairFillKind::Parting => {
-                let Some(skin_p) = skin_p.as_deref() else { return None };
+                let skin_p = skin_p.as_deref()?;
                 parting_hole(&hair_p, skin_p, rw, rh)
             }
             HairFillKind::Volume => volume_hole(&hair_p, rw, rh),
@@ -1220,7 +1215,7 @@ fn hair_fill_work(
     );
     let fill = ctx
         .stage(0.6, 0.95, "Filling from the hair", |ctl| {
-            with_doc_sampler(doc, target, sample_all, |smp, _| -> std::result::Result<Option<(Vec<f32>, Vec<f32>, usize, usize)>, photocraft_raster::Cancelled> {
+            with_doc_sampler(doc, target, sample_all, |smp, _| -> std::result::Result<HairFillOut, photocraft_raster::Cancelled> {
                 let step = photocraft_algo::segment::scale_for(crop, HAIR_FILL_SIDE * HAIR_FILL_SIDE);
                 let img = smp.rgb_scaled(crop, step);
                 let (cw, ch) = (img.w, img.h);
@@ -1233,8 +1228,7 @@ fn hair_fill_work(
                 let mut hole_surface = photocraft_raster::Surface::with_default(photocraft_doc::PixelFormat::GRAY8, &[0.0]);
                 let hole_f: Vec<f32> = hole.iter().map(|&b| if b { 1.0 } else { 0.0 }).collect();
                 hole_surface.write_region(rect, &hole_f);
-                let Some(hole_c) = photocraft_ml::resize_mask(&hole_surface.read_region(crop), crop.width() as usize, crop.height() as usize, cw, ch)
-                else {
+                let Some(hole_c) = photocraft_ml::resize_mask(&hole_surface.read_region(crop), crop.width() as usize, crop.height() as usize, cw, ch) else {
                     return Ok(None);
                 };
                 // The sampling map is the ask's teeth: hair copies, person agrees,
@@ -1318,7 +1312,9 @@ fn hair_fill(s: &mut Session, p: &Value) -> Result<Value> {
                 *active = Some(id);
                 Ok(id)
             })?;
-            Ok(json!({"layer": id.0, "filled": filled.pixels, "kind": match kind { HairFillKind::Parting => "parting", HairFillKind::Volume => "volume" }, "width": width, "height": height, "ms": t0.ms()}))
+            Ok(
+                json!({"layer": id.0, "filled": filled.pixels, "kind": match kind { HairFillKind::Parting => "parting", HairFillKind::Volume => "volume" }, "width": width, "height": height, "ms": t0.ms()}),
+            )
         },
     )
 }
@@ -2733,7 +2729,6 @@ mod tests {
         assert!(err.to_string().contains("hair"), "the ask ends honestly: {err}");
         assert_eq!(s.active().unwrap().doc.layers.len(), 1, "nothing lands without a hole");
     }
-
 }
 
 /// The foundation layer's acceptance: a real photo's analysis carries the 33 body-pose
